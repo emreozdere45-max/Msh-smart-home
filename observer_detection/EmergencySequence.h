@@ -140,10 +140,11 @@ class DetectionSequence : public EmergencySequence {
 private:
     int alarmDuration;
     int flashCount;
+    bool flashAcknowledged;
 
 public:
     DetectionSequence(int alarmSec, int flashes)
-        : alarmDuration(alarmSec), flashCount(flashes) {}
+        : alarmDuration(alarmSec), flashCount(flashes), flashAcknowledged(false) {}
 
 protected:
     std::string getName() const { return "DETECTION SYSTEM"; }
@@ -158,19 +159,42 @@ protected:
     }
 
     void escalationPhase(std::vector<Device*>& devices) {
-        std::cout << "[Detection] No response! Lights flashing "
-                  << "(1s interval, " << flashCount << " cycles)..."
-                  << std::endl;
-        for (int i = 0; i < flashCount; ++i) {
-            std::cout << "  ** Lights ON  **" << std::endl;
-            SLEEP_SEC(1);
-            std::cout << "  ** Lights OFF **" << std::endl;
-            SLEEP_SEC(1);
+        std::cout << "[Detection] No response! Lights flashing..." << std::endl;
+
+        // Calisan isiklari bul, eski durumlarini sakla
+        std::vector<Light*> lights;
+        std::vector<bool> wasOn;
+        for (size_t i = 0; i < devices.size(); ++i) {
+            Light* light = dynamic_cast<Light*>(devices[i]);
+            if (light != 0 && light->getOperationMode() == MODE_ACTIVE) {
+                lights.push_back(light);
+                wasOn.push_back(light->getPowerState() == POWER_ON);
+            }
+        }
+
+        // 1 saniye arayla yak/sondur, her saniye tus kontrol et
+        flashAcknowledged = false;
+        for (int i = 0; i < flashCount * 2 && !flashAcknowledged; ++i) {
+            bool on = (i % 2 == 0);
+            for (size_t j = 0; j < lights.size(); ++j) {
+                if (on) lights[j]->turnOn(); else lights[j]->turnOff();
+            }
+            std::cout << (on ? "  ** Lights ON  **" : "  ** Lights OFF **") << std::endl;
+            flashAcknowledged = waitForAcknowledge(1);
+        }
+
+        // Isiklari eski haline getir
+        for (size_t j = 0; j < lights.size(); ++j) {
+            if (wasOn[j]) lights[j]->turnOn(); else lights[j]->turnOff();
         }
     }
 
-    void finalPhase(std::vector<Device*>& devices) {
-        std::cout << "A call is placed to Fire Station." << std::endl;
+    void finalPhase(std::vector<Device*>&) {
+        if (flashAcknowledged) {
+            std::cout << "[Detection] User acknowledged. Fire Station not called." << std::endl;
+        } else {
+            std::cout << "A call is placed to Fire Station." << std::endl;
+        }
     }
 
     void cleanup() {
