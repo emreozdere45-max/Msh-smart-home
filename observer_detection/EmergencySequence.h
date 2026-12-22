@@ -19,7 +19,7 @@
 #ifndef EMERGENCY_SEQUENCE_H
 #define EMERGENCY_SEQUENCE_H
 
-#include "SecurityChain.h"
+#include "../devices/Devices.h"
 #include <iostream>
 #include <vector>
 #include <string>
@@ -175,56 +175,6 @@ protected:
 
     void cleanup() {
         std::cout << "[Detection] Alarm deactivated." << std::endl;
-    }
-};
-
-// ============================================================
-// SecuritySequence — KESILEMEZ (REQ13, Senaryo Adim 26)
-//
-// Kamera hareket algiladi:
-//   Chain of Responsibility kullanir:
-//   AlarmHandler -> LightHandler -> CallPoliceHandler
-//
-// Bu sekans KESILEMEZ: kullanici mudahale edemez.
-// ============================================================
-
-class SecuritySequence : public EmergencySequence {
-private:
-    // Chain of Responsibility nesneleri
-    ChainAlarmHandler   alarmHandler;
-    ChainLightHandler   lightHandler;
-    ChainCallPoliceHandler policeHandler;
-
-public:
-    SecuritySequence(int alarmSec, int lightSec)
-        : alarmHandler(alarmSec), lightHandler(lightSec) {
-        // Zinciri kur: alarm -> isik -> polis
-        alarmHandler.setNext(&lightHandler);
-        lightHandler.setNext(&policeHandler);
-    }
-
-protected:
-    std::string getName() const { return "SECURITY SYSTEM"; }
-    bool isInterruptible() const { return false; }
-
-    bool alarmPhase(std::vector<Device*>& devices) {
-        // Kesilemez — her zaman false don
-        return false;
-    }
-
-    void escalationPhase(std::vector<Device*>& devices) {
-        // Chain of Responsibility burada devreye girer
-        std::cout << "[Security] Starting chain: Alarm -> Lights -> Police"
-                  << std::endl;
-        alarmHandler.handle(devices);
-    }
-
-    void finalPhase(std::vector<Device*>& devices) {
-        // Zincir zaten polisi cagirdi, ek islem yok
-    }
-
-    void cleanup() {
-        std::cout << "[Security] System returning to normal." << std::endl;
     }
 };
 

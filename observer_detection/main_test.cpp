@@ -95,23 +95,6 @@ int main() {
     detection.execute(devices);
 
     // ==========================================
-    // TEST 3: SECURITY SEQUENCE (Senaryo Adim 26)
-    // Template Method + Chain of Responsibility
-    // KESILEMEZ
-    //
-    // Alarm -> Isiklar -> Polis
-    // ==========================================
-    std::cout << "###################################" << std::endl;
-    std::cout << "# TEST 3: TEMPLATE + CHAIN OF     #" << std::endl;
-    std::cout << "#         RESPONSIBILITY           #" << std::endl;
-    std::cout << "# Security (Scenario Step 26)     #" << std::endl;
-    std::cout << "# NOT interruptible               #" << std::endl;
-    std::cout << "###################################" << std::endl;
-
-    SecuritySequence security(TEST_SEC_ALARM, TEST_SEC_LIGHT);
-    security.execute(devices);
-
-    // ==========================================
     // CLEANUP
     // ==========================================
     for (size_t i = 0; i < devices.size(); ++i) {
