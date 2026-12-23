@@ -68,6 +68,7 @@ public:
     }
 
     int getId() const { return id; }
+    void setId(int newId) { id = newId; } // her cihaz turunun kendi numarasi icin
     std::string getName() const { return name; }
     PowerState getPowerState() const { return powerState; }
     OperationMode getOperationMode() const { return operationMode; }

@@ -12,11 +12,18 @@ public:
 virtual ~IModeStrategy() {}
 virtual std::string getName() const = 0;
 virtual void apply() const = 0;
+// Modun istedigi cihaz durumlari (kamera ve dedektorler hep acik)
+virtual bool lightOn() const = 0;
+virtual bool tvOn() const = 0;
+virtual bool musicOn() const = 0;
 };
 
 class NormalMode : public IModeStrategy {
 public:
 std::string getName() const { return "Normal"; }
+bool lightOn() const { return true; }
+bool tvOn() const { return false; }
+bool musicOn() const { return false; }
 void apply() const {
 std::cout << "[Mode: Normal] Lights ON, TV OFF, Music OFF, Camera/Detectors ON\n";
 }
@@ -25,14 +32,20 @@ std::cout << "[Mode: Normal] Lights ON, TV OFF, Music OFF, Camera/Detectors ON\n
 class EveningMode : public IModeStrategy {
 public:
 std::string getName() const { return "Evening"; }
+bool lightOn() const { return false; }
+bool tvOn() const { return false; }
+bool musicOn() const { return false; }
 void apply() const {
-std::cout << "[Mode: Evening] Lights DIM/ON, TV ON, Music OFF, Camera/Detectors ON\n";
+std::cout << "[Mode: Evening] Lights OFF, TV OFF, Music OFF, Camera/Detectors ON\n";
 }
 };
 
 class PartyMode : public IModeStrategy {
 public:
 std::string getName() const { return "Party"; }
+bool lightOn() const { return true; }
+bool tvOn() const { return false; }
+bool musicOn() const { return true; }
 void apply() const {
 std::cout << "[Mode: Party] Lights ON, Music ON, TV OFF, Camera/Detectors ON\n";
 }
@@ -41,6 +54,9 @@ std::cout << "[Mode: Party] Lights ON, Music ON, TV OFF, Camera/Detectors ON\n";
 class CinemaMode : public IModeStrategy {
 public:
 std::string getName() const { return "Cinema"; }
+bool lightOn() const { return false; }
+bool tvOn() const { return true; }
+bool musicOn() const { return false; }
 void apply() const {
 std::cout << "[Mode: Cinema] Lights OFF, TV ON, Music OFF, Camera/Detectors ON\n";
 }
@@ -56,6 +72,8 @@ void setMode(IModeStrategy* mode) {
     currentMode = mode;
     if (currentMode) currentMode->apply();
 }
+
+IModeStrategy* getMode() const { return currentMode; }
 
 std::string getModeName() const {
     return currentMode ? currentMode->getName() : "None";

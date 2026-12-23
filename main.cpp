@@ -1,32 +1,34 @@
 // ============================================================
-// main.cpp — MSH Smart Home — Full Integration
-// Kisi 5: Parsa (Menu, Logging, Integration)
+// main.cpp - MSH Smart Home - Full Integration
+// Kisi 5: Parsa (Menu, Command Pattern, Integration)
 //
-// Tum modulleri birlestiren ana dosya.
-// 12 Design Pattern + 27 adimlik senaryo
+// Hocanin istedigi 10 secenekli menu + 3 simule olay (Adim 25-27)
 //
-// Derleme:
-//   g++ -std=c++98 -o msh main.cpp
-//   ./msh
+// Derleme: g++ -std=c++98 -o msh main.cpp
 // ============================================================
 
-#include "devices/Device.h"
 #include "devices/Devices.h"
 #include "devices/Factories.h"
+#include "logger/Logger.h"
+#include "menu_pages/HomeStatus.h"
+#include "menu_pages/Pages.h"
 #include "mode_state/ModeState.h"
-#include "observer_detection/Observer.h"
 #include "observer_detection/EmergencySequence.h"
+#include "observer_detection/Observer.h"
+#include "security_system/SecuritySystem.h"
 
-#include <iostream>
-#include <vector>
-#include <string>
+#include <cctype>
 #include <cstdlib>
+#include <iostream>
+#include <map>
 #include <sstream>
+#include <string>
+#include <vector>
+
+typedef std::vector<Device*> DeviceList;
 
 // ============================================================
-// COMMAND PATTERN (12. Design Pattern)
-// Her menu islemini Command nesnesi olarak sarmalar.
-// Boylece logging ve undo/redo otomatik olur.
+// COMMAND PATTERN
 // ============================================================
 
 class ICommand {
@@ -37,29 +39,22 @@ public:
     virtual std::string getDescription() const = 0;
 };
 
-// ---- Command: Cihaz Ac ----
 class TurnOnCommand : public ICommand {
 private:
     Device* device;
+    bool wasOn;
 public:
-    TurnOnCommand(Device* d) : device(d) {}
+    TurnOnCommand(Device* d) : device(d), wasOn(false) {}
 
     void execute() {
+        wasOn = (device->getPowerState() == POWER_ON);
         device->turnOn();
-        std::cout << "[CMD] " << device->getName() << " turned ON." << std::endl;
+        std::cout << device->getName() << " on" << std::endl;
     }
-
-    void undo() {
-        device->turnOff();
-        std::cout << "[CMD-UNDO] " << device->getName() << " turned OFF." << std::endl;
-    }
-
-    std::string getDescription() const {
-        return "Turn ON " + device->getName();
-    }
+    void undo() { if (!wasOn) device->turnOff(); }
+    std::string getDescription() const { return "Power on " + device->getName(); }
 };
 
-// ---- Command: Cihaz Kapat ----
 class TurnOffCommand : public ICommand {
 private:
     Device* device;
@@ -69,687 +64,458 @@ public:
 
     void execute() {
         wasOn = (device->getPowerState() == POWER_ON);
-        bool result = device->turnOff();
-        if (result) {
-            std::cout << "[CMD] " << device->getName() << " turned OFF." << std::endl;
-        } else {
-            std::cout << "[CMD] " << device->getName() << " cannot be turned off!" << std::endl;
-        }
+        // Dedektorler kritik cihazdir, turnOff() false doner
+        if (device->turnOff()) std::cout << device->getName() << " off" << std::endl;
     }
-
-    void undo() {
-        if (wasOn) {
-            device->turnOn();
-            std::cout << "[CMD-UNDO] " << device->getName() << " turned ON." << std::endl;
-        }
-    }
-
-    std::string getDescription() const {
-        return "Turn OFF " + device->getName();
-    }
+    void undo() { if (wasOn) device->turnOn(); }
+    std::string getDescription() const { return "Power off " + device->getName(); }
 };
 
-// ---- Command: Mod Degistir ----
+// Modun istedigi isik, TV ve muzik durumunu cihazlara uygular
+void applyMode(const IModeStrategy* mode, DeviceList& devices) {
+    for (size_t i = 0; i < devices.size(); ++i) {
+        Device* d = devices[i];
+        if (d->getOperationMode() == MODE_INACTIVE) continue; // bozuk
+        bool on;
+        if (dynamic_cast<Light*>(d) != 0) on = mode->lightOn();
+        else if (dynamic_cast<TV*>(d) != 0) on = mode->tvOn();
+        else if (dynamic_cast<MusicSystem*>(d) != 0) on = mode->musicOn();
+        else continue; // kamera ve dedektorlere dokunma
+
+        if (on != (d->getPowerState() == POWER_ON)) {
+            if (on) d->turnOn(); else d->turnOff();
+        }
+    }
+}
+
 class ChangeModeCommand : public ICommand {
 private:
-    ModeContext* ctx;
+    ModeContext& context;
+    DeviceList& devices;
     IModeStrategy* newMode;
-    IModeStrategy* prevMode;
+    IModeStrategy* oldMode;
+
+    void change(IModeStrategy* mode) {
+        context.setMode(mode);
+        applyMode(mode, devices);
+        std::cout << "Mode changed to " << mode->getName() << std::endl;
+    }
 public:
-    ChangeModeCommand(ModeContext* c, IModeStrategy* newM, IModeStrategy* prevM)
-        : ctx(c), newMode(newM), prevMode(prevM) {}
+    ChangeModeCommand(ModeContext& c, DeviceList& d, IModeStrategy* mode)
+        : context(c), devices(d), newMode(mode), oldMode(c.getMode()) {}
 
-    void execute() {
-        ctx->setMode(newMode);
-        std::cout << "[CMD] Mode changed to " << newMode->getName() << std::endl;
-    }
-
-    void undo() {
-        ctx->setMode(prevMode);
-        std::cout << "[CMD-UNDO] Mode reverted to " << prevMode->getName() << std::endl;
-    }
-
-    std::string getDescription() const {
-        return "Change mode to " + newMode->getName();
-    }
+    void execute() { change(newMode); }
+    void undo() { change(oldMode); }
+    std::string getDescription() const { return "Change mode to " + newMode->getName(); }
 };
 
-// ============================================================
-// COMMAND HISTORY — Logging + Undo/Redo (Memento-like)
-// ============================================================
-
+// Komutlari calistirir, log'a yazar, geri alir
 class CommandHistory {
 private:
     std::vector<ICommand*> history;
-    int current;
-
+    Logger& logger;
+    CommandHistory(const CommandHistory&);
+    CommandHistory& operator=(const CommandHistory&);
 public:
-    CommandHistory() : current(-1) {}
+    CommandHistory(Logger& l) : logger(l) {}
+    ~CommandHistory() { clear(); }
 
-    ~CommandHistory() {
-        for (size_t i = 0; i < history.size(); ++i) {
-            delete history[i];
-        }
+    void run(ICommand* command) {
+        command->execute();
+        logger.write(command->getDescription());
+        history.push_back(command);
     }
 
-    void executeCommand(ICommand* cmd) {
-        cmd->execute();
-
-        // Redo gecmisini temizle
-        while ((int)history.size() > current + 1) {
-            delete history.back();
-            history.pop_back();
-        }
-
-        history.push_back(cmd);
-        current++;
-        std::cout << "[LOG] " << cmd->getDescription() << std::endl;
-    }
-
-    void undoCommand() {
-        if (current < 0) {
-            std::cout << "[LOG] Nothing to undo." << std::endl;
+    void undoLast() {
+        if (history.empty()) {
+            std::cout << "Nothing to undo." << std::endl;
             return;
         }
-        std::cout << "[LOG-UNDO] Undoing: " << history[current]->getDescription() << std::endl;
-        history[current]->undo();
-        current--;
+        ICommand* last = history.back();
+        history.pop_back();
+        last->undo();
+        std::cout << "Undone: " << last->getDescription() << std::endl;
+        logger.write("Undo: " + last->getDescription());
+        delete last;
     }
 
-    void redoCommand() {
-        if (current + 1 >= (int)history.size()) {
-            std::cout << "[LOG] Nothing to redo." << std::endl;
-            return;
-        }
-        current++;
-        std::cout << "[LOG-REDO] Redoing: " << history[current]->getDescription() << std::endl;
-        history[current]->execute();
-    }
-
-    void printHistory() const {
-        std::cout << std::endl;
-        std::cout << "=== Command History ===" << std::endl;
-        if (current < 0) {
-            std::cout << "  (empty)" << std::endl;
-        }
-        for (int i = 0; i <= current; ++i) {
-            std::cout << "  " << (i + 1) << ". " << history[i]->getDescription();
-            if (i == current) std::cout << "  <-- current";
-            std::cout << std::endl;
-        }
-        std::cout << "=======================" << std::endl;
+    // Cihaz silinince eski komutlar gecersiz isaretci tutmasin
+    void clear() {
+        for (size_t i = 0; i < history.size(); ++i) delete history[i];
+        history.clear();
     }
 };
 
 // ============================================================
-// YARDIMCI FONKSIYONLAR
+// YARDIMCILAR
 // ============================================================
 
-void listDevices(const std::vector<Device*>& devices) {
-    std::cout << std::endl;
-    std::cout << "=== Registered Devices ===" << std::endl;
-    for (size_t i = 0; i < devices.size(); ++i) {
-        std::cout << "[" << i << "] ";
-        devices[i]->printInfo();
+std::string toText(int n) {
+    std::ostringstream out;
+    out << n;
+    return out.str();
+}
+
+// Girdi biterse program sonsuz donguye girmesin
+bool readLine(const std::string& question, std::string& answer) {
+    std::cout << question;
+    if (!std::getline(std::cin, answer)) { answer = ""; return false; }
+    if (!answer.empty() && answer[answer.size() - 1] == '\r') answer.erase(answer.size() - 1);
+    return true;
+}
+
+char askLetter(const std::string& question) {
+    std::string text;
+    readLine(question, text);
+    return text.empty() ? ' ' : static_cast<char>(std::toupper(static_cast<unsigned char>(text[0])));
+}
+
+// Bos birakilirsa varsayilan deger
+int askNumber(const std::string& question, int defaultValue) {
+    std::string text;
+    readLine(question, text);
+    return text.empty() ? defaultValue : std::atoi(text.c_str());
+}
+
+std::string askText(const std::string& question, const std::string& defaultValue) {
+    std::string text;
+    readLine(question, text);
+    return text.empty() ? defaultValue : text;
+}
+
+bool isKind(const Device* d, char kind) {
+    switch (kind) {
+        case 'L': return dynamic_cast<const Light*>(d) != 0;
+        case 'C': return dynamic_cast<const Camera*>(d) != 0;
+        case 'T': return dynamic_cast<const TV*>(d) != 0;
+        case 'D': return dynamic_cast<const SmokeDetector*>(d) != 0 || dynamic_cast<const GasDetector*>(d) != 0;
+        case 'S': return dynamic_cast<const MusicSystem*>(d) != 0;
     }
-    std::cout << "==========================" << std::endl;
+    return false;
 }
 
-int getDeviceIndex(int deviceCount) {
-    std::cout << "Enter device index: ";
-    std::string input;
-    std::getline(std::cin, input);
-    int idx = std::atoi(input.c_str());
-    if (idx < 0 || idx >= deviceCount) {
-        std::cout << "Invalid index!" << std::endl;
-        return -1;
+std::string kindName(char kind) {
+    switch (kind) {
+        case 'L': return "Light";
+        case 'C': return "Camera";
+        case 'T': return "TV";
+        case 'D': return "Smoke and Gas Detector";
+        case 'S': return "Sound System";
     }
-    return idx;
-}
-
-std::string intToStr(int n) {
-    std::ostringstream oss;
-    oss << n;
-    return oss.str();
-}
-
-void pressEnterToContinue() {
-    std::cout << std::endl << "Press ENTER to continue...";
-    std::string dummy;
-    std::getline(std::cin, dummy);
+    return "";
 }
 
 // ============================================================
-// SENARYO DEMO — 27 Adim
+// UYGULAMA
 // ============================================================
 
-void runScenarioDemo(std::vector<Device*>& devices,
-                     ModeContext& modeCtx,
-                     NormalMode& normalMode, EveningMode& eveningMode,
-                     PartyMode& partyMode, CinemaMode& cinemaMode,
-                     SystemStateManager& stateMgr,
-                     NotificationManager& notifMgr,
-                     CommandHistory& cmdHistory) {
+class SmartHome {
+private:
+    Logger logger;
+    DeviceList devices;
+    std::map<char, int> lastId; // her turun kendi sayaci, silinen ID tekrar kullanilmaz
 
-    std::cout << std::endl;
-    std::cout << "========================================" << std::endl;
-    std::cout << "   MSH FULL SCENARIO DEMO (27 Steps)   " << std::endl;
-    std::cout << "========================================" << std::endl;
-    std::cout << std::endl;
+    NormalMode normalMode;
+    EveningMode eveningMode;
+    PartyMode partyMode;
+    CinemaMode cinemaMode;
+    ModeContext modeContext;
+    SystemStateManager stateManager;
 
-    // ---- Adim 1-3: 3 Light olustur ----
-    std::cout << "--- Step 1: Create Light 1 ---" << std::endl;
-    Light* light1 = new Light("Light 1", "White", 80);
-    devices.push_back(light1);
-    light1->printInfo();
+    NotificationManager notifications;
+    SecuritySystem security;
+    CommandHistory commands;
 
-    std::cout << "--- Step 2: Create Light 2 ---" << std::endl;
-    Light* light2 = new Light("Light 2", "White", 80);
-    devices.push_back(light2);
-    light2->printInfo();
+    void store(Device* d, int id) {
+        d->setId(id);
+        devices.push_back(d);
+    }
 
-    std::cout << "--- Step 3: Create Light 3 ---" << std::endl;
-    Light* light3 = new Light("Light 3", "Yellow", 60);
-    devices.push_back(light3);
-    light3->printInfo();
+    // Isim: "Light 2" ya da kullanici isim verdiyse "Light 2 Chandelier"
+    std::string label(char kind, int id, const std::string& given) const {
+        std::string text = kindName(kind) + " " + toText(id);
+        return given.empty() ? text : text + " " + given;
+    }
 
-    // ---- Adim 4: Camera olustur ----
-    std::cout << "\n--- Step 4: Create Camera ---" << std::endl;
-    Camera* cam1 = new Camera("Hikvision Cam", true, 24, true);
-    devices.push_back(cam1);
-    cam1->printInfo();
+    // Belirtilen turu listeler, ID sorar. Bulamazsa 0 doner.
+    int chooseId(char kind) {
+        bool any = false;
+        for (size_t i = 0; i < devices.size(); ++i) {
+            if (isKind(devices[i], kind)) { devices[i]->printInfo(); any = true; }
+        }
+        if (!any) {
+            std::cout << "No " << kindName(kind) << " in the system." << std::endl;
+            return 0;
+        }
+        int id = askNumber("Enter id: ", 0);
+        if (find(kind, id) == 0) {
+            std::cout << "There is no " << kindName(kind) << " " << id << "." << std::endl;
+            return 0;
+        }
+        return id;
+    }
 
-    // ---- Adim 5: Samsung TV (Factory Method) ----
-    std::cout << "\n--- Step 5: Create Samsung TV (Factory Method) ---" << std::endl;
-    TV* tv1 = TVFactory::createTV("Samsung");
-    devices.push_back(tv1);
-    tv1->printInfo();
+    Device* find(char kind, int id) {
+        for (size_t i = 0; i < devices.size(); ++i) {
+            if (isKind(devices[i], kind) && devices[i]->getId() == id) return devices[i];
+        }
+        return 0;
+    }
 
-    // ---- Adim 6: LG TV (Factory Method) ----
-    std::cout << "\n--- Step 6: Create LG TV (Factory Method) ---" << std::endl;
-    TV* tv2 = TVFactory::createTV("LG");
-    devices.push_back(tv2);
-    tv2->printInfo();
+    NotificationType askNotification() {
+        char c = askLetter("Failure notification - (S)MS, (A)larm, (L)og: ");
+        return c == 'A' ? NOTIFY_ALARM : (c == 'L' ? NOTIFY_LOG : NOTIFY_SMS);
+    }
 
-    // ---- Adim 7: Detector Pair (Abstract Factory) ----
-    std::cout << "\n--- Step 7: Create Detector Pair (Abstract Factory) ---" << std::endl;
-    StandardDetectorFactory detFactory;
-    std::pair<SmokeDetector*, GasDetector*> detPair = detFactory.createDetectorPair("Kitchen");
-    devices.push_back(detPair.first);
-    devices.push_back(detPair.second);
-    detPair.first->printInfo();
-    detPair.second->printInfo();
+    // Tek bir cihazi kullaniciya sorarak olusturur
+    Device* configure(char kind, int id, std::string& given) {
+        std::cout << "-- " << kindName(kind) << " " << id << " configuration --" << std::endl;
+        Device* d = 0;
+        if (kind == 'L') {
+            char connector = askLetter("Connector - (S)tandard, (C)hina: ");
+            given = askText("Name: ", "");
+            std::string color = askText("Color [White]: ", "White");
+            int illumination = askNumber("Illumination % [80]: ", 80);
+            if (connector == 'C') d = new ChinaLightAdapter(new ChinaLight(label(kind, id, given)), color, illumination);
+            else d = new Light("", color, illumination);
+        } else if (kind == 'C') {
+            given = askText("Name: ", "");
+            bool motion = askLetter("Motion detection (Y/N) [Y]: ") != 'N';
+            int fps = askNumber("FPS [24]: ", 24);
+            bool night = askLetter("Night vision (Y/N) [Y]: ") != 'N';
+            d = new Camera("", motion, fps, night);
+        } else { // TV
+            bool lg = askLetter("Model - (S)amsung, (L)G: ") == 'L';
+            given = lg ? "LG" : "Samsung";
+            d = TVFactory::createTV(given); // Factory Method
+        }
+        d->setName(label(kind, id, given));
+        notifications.setupDevice(d, askNotification());
+        return d;
+    }
 
-    // ---- Adim 8: Clone Light 1 (Prototype) ----
-    std::cout << "\n--- Step 8: Clone Light 1 (Prototype Pattern) ---" << std::endl;
-    Device* light4 = light1->clone();
-    devices.push_back(light4);
-    std::cout << "Cloned: " << light4->getName() << " (ID: " << light4->getId() << ")" << std::endl;
-    light4->printInfo();
+    void addDetectors(int quantity) {
+        StandardDetectorFactory factory; // Abstract Factory: ikisi birlikte
+        for (int i = 0; i < quantity; ++i) {
+            int id = ++lastId['D'];
+            std::string given = askText("Detector name [S&G Detector]: ", "S&G Detector");
+            std::pair<SmokeDetector*, GasDetector*> pair = factory.createDetectorPair(given + " " + toText(id));
+            NotificationType type = askNotification();
+            notifications.setupDevice(pair.first, type);
+            notifications.setupDevice(pair.second, type);
+            store(pair.first, id);
+            store(pair.second, id);
+        }
+    }
 
-    // ---- Adim 9: ChinaLight + Adapter ----
-    std::cout << "\n--- Step 9: Create ChinaLight + Adapter (Adapter Pattern) ---" << std::endl;
-    ChinaLight* chinaRaw = new ChinaLight("Xiaomi Bulb");
-    ChinaLightAdapter* chinaAdapter = new ChinaLightAdapter(chinaRaw);
-    devices.push_back(chinaAdapter);
-    chinaAdapter->printInfo();
+    void addDevice() {
+        char kind = askLetter("(L)ight, Smoke & Gas (D)etector, (C)amera, (T)V: ");
+        if (kind != 'L' && kind != 'D' && kind != 'C' && kind != 'T') {
+            std::cout << "Invalid device type." << std::endl;
+            return;
+        }
+        int quantity = askNumber("Quantity [1]: ", 1);
+        if (quantity < 1 || quantity > 50) {
+            std::cout << "Quantity must be between 1 and 50." << std::endl;
+            return;
+        }
 
-    // ---- Adim 10: Alarm Singleton ----
-    std::cout << "\n--- Step 10: Get Alarm (Singleton Pattern) ---" << std::endl;
-    Alarm* alarm = Alarm::getInstance();
-    devices.push_back(alarm);
-    alarm->printInfo();
-    std::cout << "Same instance? " << (Alarm::getInstance() == alarm ? "YES" : "NO") << std::endl;
+        int first = lastId[kind] + 1;
+        if (kind == 'D') {
+            addDetectors(quantity);
+        } else {
+            std::string given;
+            Device* prototype = configure(kind, ++lastId[kind], given);
+            store(prototype, lastId[kind]);
 
-    // ---- Adim 11: MusicSystem ----
-    std::cout << "\n--- Step 11: Create MusicSystem ---" << std::endl;
-    MusicSystem* music = new MusicSystem("JBL Speaker");
-    devices.push_back(music);
-    music->printInfo();
+            bool copy = quantity > 1 &&
+                        askLetter("Copy this configuration to the others? (Y/N): ") == 'Y';
+            for (int i = 1; i < quantity; ++i) {
+                int id = ++lastId[kind];
+                if (copy) {
+                    Device* d = prototype->clone(); // Prototype
+                    d->setName(label(kind, id, given));
+                    store(d, id);
+                } else {
+                    std::string other;
+                    Device* d = configure(kind, id, other);
+                    store(d, id);
+                }
+            }
+        }
+        applyMode(modeContext.getMode(), devices); // yeni cihaz moda uysun
 
-    // ---- Adim 12: Tum cihazlari listele ----
-    std::cout << "\n--- Step 12: List All Devices ---" << std::endl;
-    listDevices(devices);
+        std::string text = kindName(kind) + " " + toText(first);
+        if (quantity > 1) text += ".." + toText(lastId[kind]);
+        std::cout << text << " added." << std::endl;
+        logger.write("Add " + text);
+    }
 
-    pressEnterToContinue();
+    void removeDevice() {
+        char kind = askLetter("(L)ight, Smoke & Gas (D)etector, (C)amera, (T)V: ");
+        if (kind == 'S' || kindName(kind).empty()) {
+            std::cout << "Invalid device type." << std::endl;
+            return;
+        }
+        int id = chooseId(kind);
+        if (id == 0) return;
 
-    // ---- Adim 13: Normal Mode (Strategy) ----
-    std::cout << "\n--- Step 13: Set Normal Mode (Strategy Pattern) ---" << std::endl;
-    modeCtx.setMode(&normalMode);
+        commands.clear();
+        for (size_t i = devices.size(); i > 0; --i) { // dedektor cifti birlikte silinir
+            Device* d = devices[i - 1];
+            if (isKind(d, kind) && d->getId() == id) {
+                devices.erase(devices.begin() + (i - 1));
+                delete d;
+            }
+        }
+        std::string text = kindName(kind) + " " + toText(id);
+        std::cout << text << " removed." << std::endl;
+        logger.write("Remove " + text);
+    }
 
-    // ---- Adim 14: Evening Mode ----
-    std::cout << "\n--- Step 14: Set Evening Mode ---" << std::endl;
-    modeCtx.setMode(&eveningMode);
+    void powerDevice(bool on) {
+        char kind = askLetter("(L)ight, Smoke & Gas (D)etector, (C)amera, (T)V, (S)ound System: ");
+        if (kindName(kind).empty()) {
+            std::cout << "Invalid device type." << std::endl;
+            return;
+        }
+        int id = chooseId(kind);
+        if (id == 0) return;
+        for (size_t i = 0; i < devices.size(); ++i) {
+            if (!isKind(devices[i], kind) || devices[i]->getId() != id) continue;
+            if (on) commands.run(new TurnOnCommand(devices[i]));
+            else commands.run(new TurnOffCommand(devices[i]));
+        }
+    }
 
-    // ---- Adim 15: Party Mode ----
-    std::cout << "\n--- Step 15: Set Party Mode ---" << std::endl;
-    modeCtx.setMode(&partyMode);
+    void changeMode() {
+        IModeStrategy* mode = 0;
+        switch (askLetter("(N)ormal, (E)vening, (P)arty, (C)inema: ")) {
+            case 'N': mode = &normalMode; break;
+            case 'E': mode = &eveningMode; break;
+            case 'P': mode = &partyMode; break;
+            case 'C': mode = &cinemaMode; break;
+            default: std::cout << "Invalid mode." << std::endl; return;
+        }
+        commands.run(new ChangeModeCommand(modeContext, devices, mode));
+    }
 
-    // ---- Adim 16: High Performance State ----
-    std::cout << "\n--- Step 16: Change to High Performance State (State Pattern) ---" << std::endl;
-    stateMgr.changeState("High Performance");
+    void changeState() {
+        switch (askLetter("(N)ormal, (H)igh Performance, (L)ow Power, (S)leep, (P)revious one, ne(X)t one: ")) {
+            case 'N': stateManager.changeState("Normal"); break;
+            case 'H': stateManager.changeState("High Performance"); break;
+            case 'L': stateManager.changeState("Low Power"); break;
+            case 'S': stateManager.changeState("Sleep"); break;
+            case 'P': stateManager.undo(); break; // Memento
+            case 'X': stateManager.redo(); break;
+            default: std::cout << "Invalid state." << std::endl; return;
+        }
+        std::cout << "State changed to " << stateManager.getCurrentStateName() << std::endl;
+        logger.write("State is " + stateManager.getCurrentStateName());
+    }
 
-    // ---- Adim 17: Low Power State ----
-    std::cout << "\n--- Step 17: Change to Low Power State ---" << std::endl;
-    stateMgr.changeState("Low Power");
+    // ---- Simule olaylar (Senaryo Adim 25-27) ----
 
-    // ---- Adim 18: Undo -> High Performance (Memento) ----
-    std::cout << "\n--- Step 18: Undo State (Memento Pattern) ---" << std::endl;
-    stateMgr.undo();
-    std::cout << "Current state: " << stateMgr.getCurrentStateName() << std::endl;
+    void simulateSmoke() {
+        bool any = false;
+        for (size_t i = 0; i < devices.size(); ++i) any = any || isKind(devices[i], 'D');
+        if (!any) {
+            std::cout << "There is no detector in the system." << std::endl;
+            return;
+        }
+        logger.write("Event: smoke detected");
+        DetectionSequence detection(10, 5);
+        detection.execute(devices);
+    }
 
-    // ---- Adim 19: Redo -> Low Power (Memento) ----
-    std::cout << "\n--- Step 19: Redo State (Memento Pattern) ---" << std::endl;
-    stateMgr.redo();
-    std::cout << "Current state: " << stateMgr.getCurrentStateName() << std::endl;
+    void simulateMotion() {
+        const Camera* camera = 0;
+        for (size_t i = 0; i < devices.size() && camera == 0; ++i) {
+            const Camera* c = dynamic_cast<const Camera*>(devices[i]);
+            if (c != 0 && c->getPowerState() == POWER_ON && c->getOperationMode() == MODE_ACTIVE) camera = c;
+        }
+        logger.write("Event: motion detected");
+        security.onMotionDetected(camera, devices);
+    }
 
-    pressEnterToContinue();
+    void simulateFailure() {
+        char kind = askLetter("(L)ight, Smoke & Gas (D)etector, (C)amera, (T)V: ");
+        if (kindName(kind).empty()) {
+            std::cout << "Invalid device type." << std::endl;
+            return;
+        }
+        int id = chooseId(kind);
+        if (id == 0) return;
+        Device* d = find(kind, id);
+        d->triggerFailure(); // Observer
+        d->printInfo();
+        logger.write("Event: " + d->getName() + " failed");
+    }
 
-    // ---- Adim 20: Light 1 ac (Command) ----
-    std::cout << "\n--- Step 20: Turn ON Light 1 (Command Pattern) ---" << std::endl;
-    cmdHistory.executeCommand(new TurnOnCommand(light1));
+    void printMenu() const {
+        std::cout << std::endl
+                  << "MY SWEET HOME (MSH)" << std::endl
+                  << "[1] Get Home Status" << std::endl
+                  << "[2] Add Device" << std::endl
+                  << "[3] Remove Device" << std::endl
+                  << "[4] Power on Device" << std::endl
+                  << "[5] Power off Device" << std::endl
+                  << "[6] Change Mode" << std::endl
+                  << "[7] Change State" << std::endl
+                  << "[8] Manual" << std::endl
+                  << "[9] About" << std::endl
+                  << "[10] Shutdown" << std::endl
+                  << "Simulated events: [11] Smoke  [12] Motion  [13] Device failure" << std::endl
+                  << "Extra: [14] Undo last command" << std::endl;
+    }
 
-    // ---- Adim 21: Light 2 ac ----
-    std::cout << "\n--- Step 21: Turn ON Light 2 (Command Pattern) ---" << std::endl;
-    cmdHistory.executeCommand(new TurnOnCommand(light2));
+public:
+    SmartHome() : logger("msh_log.txt"), modeContext(&normalMode), commands(logger) {
+        MusicSystem* music = new MusicSystem("Sound System 1");
+        store(music, ++lastId['S']);
+    }
 
-    // ---- Adim 22: Camera kapat ----
-    std::cout << "\n--- Step 22: Turn OFF Camera (Command Pattern) ---" << std::endl;
-    cmdHistory.executeCommand(new TurnOffCommand(cam1));
+    ~SmartHome() {
+        commands.clear();
+        for (size_t i = 0; i < devices.size(); ++i) delete devices[i];
+    }
 
-    // ---- Adim 23: Undo -> Camera tekrar ac (Command Undo) ----
-    std::cout << "\n--- Step 23: Undo Last Command (Camera back ON) ---" << std::endl;
-    cmdHistory.undoCommand();
+    void run() {
+        std::string choice;
+        while (true) {
+            printMenu();
+            if (!readLine("Choice: ", choice)) break;
+            logger.write("Menu " + choice);
 
-    // ---- Adim 24: Command History goster ----
-    std::cout << "\n--- Step 24: Show Command History ---" << std::endl;
-    cmdHistory.printHistory();
-
-    pressEnterToContinue();
-
-    // ---- Adim 25: Detection Sequence (Template Method — KESILEBILIR) ----
-    std::cout << "\n--- Step 25: Detection Sequence (Template Method) ---" << std::endl;
-    std::cout << "   Interruptible: Press any key to acknowledge alarm." << std::endl;
-    std::cout << "   (Using short durations for demo: 3s alarm, 2 flashes)" << std::endl;
-    DetectionSequence detection(3, 2);  // demo: 3sn alarm, 2 flash
-    detection.execute(devices);
-
-    pressEnterToContinue();
-
-    // ---- Adim 26: Security Sequence (Template + Chain — KESILEMEZ) ----
-    std::cout << "\n--- Step 26: Security Sequence (Chain of Responsibility) ---" << std::endl;
-    std::cout << "   NOT interruptible. Chain: Alarm -> Lights -> Police" << std::endl;
-    std::cout << "   (Using short durations for demo: 2s alarm, 2s lights)" << std::endl;
-    SecuritySequence security(2, 2);  // demo: 2sn alarm, 2sn isik
-    security.execute(devices);
-
-    pressEnterToContinue();
-
-    // ---- Adim 27: Observer — Light 2 ariza, SMS bildirimi ----
-    std::cout << "\n--- Step 27: Observer Pattern — Device Failure + SMS ---" << std::endl;
-    notifMgr.setupDevice(light2, NOTIFY_SMS);
-    std::cout << "Light 2 BEFORE failure:" << std::endl;
-    light2->printInfo();
-    std::cout << std::endl;
-    std::cout << ">> Triggering Light 2 failure..." << std::endl;
-    light2->triggerFailure();
-    std::cout << std::endl;
-    std::cout << "Light 2 AFTER failure:" << std::endl;
-    light2->printInfo();
-
-    std::cout << std::endl;
-    std::cout << "========================================" << std::endl;
-    std::cout << "   ALL 27 STEPS COMPLETED!" << std::endl;
-    std::cout << "========================================" << std::endl;
-}
-
-// ============================================================
-// MAIN — Ana Menu Dongusu
-// ============================================================
+            switch (std::atoi(choice.c_str())) {
+                case 1:
+                    showHomeStatus(modeContext.getModeName(), stateManager.getCurrentStateName(), devices);
+                    break;
+                case 2: addDevice(); break;
+                case 3: removeDevice(); break;
+                case 4: powerDevice(true); break;
+                case 5: powerDevice(false); break;
+                case 6: changeMode(); break;
+                case 7: changeState(); break;
+                case 8: showManual(); break;
+                case 9: showAbout(); break;
+                case 10:
+                    showShutdown();
+                    logger.close();
+                    return;
+                case 11: simulateSmoke(); break;
+                case 12: simulateMotion(); break;
+                case 13: simulateFailure(); break;
+                case 14: commands.undoLast(); break;
+                default: std::cout << "Invalid choice." << std::endl;
+            }
+        }
+        logger.close();
+    }
+};
 
 int main() {
-    std::cout << "========================================" << std::endl;
-    std::cout << "   My Sweet Home (MSH) Smart Home" << std::endl;
-    std::cout << "   CENG 464 — Design Patterns Project" << std::endl;
-    std::cout << "========================================" << std::endl;
-    std::cout << std::endl;
-
-    // ---- Baslangic cihazlari ----
-    std::vector<Device*> devices;
-
-    // Mode & State nesneleri
-    NormalMode  normalMode;
-    EveningMode eveningMode;
-    PartyMode   partyMode;
-    CinemaMode  cinemaMode;
-    ModeContext modeCtx(&normalMode);
-    SystemStateManager stateMgr;
-
-    // Observer / Notification
-    NotificationManager notifMgr;
-
-    // Command History (Logging)
-    CommandHistory cmdHistory;
-
-    // Detector factory
-    StandardDetectorFactory detFactory;
-
-    // ---- ANA MENU ----
-    bool running = true;
-    while (running) {
-        std::cout << std::endl;
-        std::cout << "========================================" << std::endl;
-        std::cout << "           MSH MAIN MENU" << std::endl;
-        std::cout << "========================================" << std::endl;
-        std::cout << " 1. List all devices" << std::endl;
-        std::cout << " 2. Turn ON a device" << std::endl;
-        std::cout << " 3. Turn OFF a device" << std::endl;
-        std::cout << " 4. Clone a device (Prototype)" << std::endl;
-        std::cout << " 5. Create TV (Factory Method)" << std::endl;
-        std::cout << " 6. Create Detector Pair (Abstract Factory)" << std::endl;
-        std::cout << " 7. Set notification type" << std::endl;
-        std::cout << " 8. Trigger device failure (Observer)" << std::endl;
-        std::cout << " 9. Change Mode (Strategy)" << std::endl;
-        std::cout << "10. Change System State (State)" << std::endl;
-        std::cout << "11. Undo state (Memento)" << std::endl;
-        std::cout << "12. Redo state (Memento)" << std::endl;
-        std::cout << "13. Run Detection Sequence (Template Method)" << std::endl;
-        std::cout << "14. Run Security Sequence (Chain of Resp.)" << std::endl;
-        std::cout << "15. Undo last command (Command)" << std::endl;
-        std::cout << "16. Redo last command (Command)" << std::endl;
-        std::cout << "17. Show command history" << std::endl;
-        std::cout << "18. Create Light" << std::endl;
-        std::cout << "19. Create Camera" << std::endl;
-        std::cout << "20. Create ChinaLight + Adapter" << std::endl;
-        std::cout << "21. Create MusicSystem" << std::endl;
-        std::cout << "22. Get Alarm (Singleton)" << std::endl;
-        std::cout << "----------------------------------------" << std::endl;
-        std::cout << "30. Run Full Scenario Demo (27 Steps)" << std::endl;
-        std::cout << " 0. Exit" << std::endl;
-        std::cout << "========================================" << std::endl;
-        std::cout << "Choice: ";
-
-        std::string choiceStr;
-        std::getline(std::cin, choiceStr);
-        int choice = std::atoi(choiceStr.c_str());
-
-        switch (choice) {
-
-        case 0:
-            running = false;
-            break;
-
-        case 1:
-            listDevices(devices);
-            break;
-
-        case 2: {
-            listDevices(devices);
-            int idx = getDeviceIndex(devices.size());
-            if (idx >= 0) {
-                cmdHistory.executeCommand(new TurnOnCommand(devices[idx]));
-            }
-            break;
-        }
-
-        case 3: {
-            listDevices(devices);
-            int idx = getDeviceIndex(devices.size());
-            if (idx >= 0) {
-                cmdHistory.executeCommand(new TurnOffCommand(devices[idx]));
-            }
-            break;
-        }
-
-        case 4: {
-            listDevices(devices);
-            int idx = getDeviceIndex(devices.size());
-            if (idx >= 0) {
-                Device* cloned = devices[idx]->clone();
-                if (cloned != 0) {
-                    devices.push_back(cloned);
-                    std::cout << "Cloned: " << cloned->getName()
-                              << " (ID: " << cloned->getId() << ")" << std::endl;
-                }
-            }
-            break;
-        }
-
-        case 5: {
-            std::cout << "Enter brand (Samsung / LG): ";
-            std::string brand;
-            std::getline(std::cin, brand);
-            TV* tv = TVFactory::createTV(brand);
-            if (tv != 0) {
-                devices.push_back(tv);
-                std::cout << "Created: " << tv->getName()
-                          << " (ID: " << tv->getId() << ")" << std::endl;
-            } else {
-                std::cout << "Unknown brand!" << std::endl;
-            }
-            break;
-        }
-
-        case 6: {
-            std::cout << "Enter name prefix (e.g. Kitchen): ";
-            std::string prefix;
-            std::getline(std::cin, prefix);
-            std::pair<SmokeDetector*, GasDetector*> p = detFactory.createDetectorPair(prefix);
-            devices.push_back(p.first);
-            devices.push_back(p.second);
-            std::cout << "Created: " << p.first->getName()
-                      << " & " << p.second->getName() << std::endl;
-            break;
-        }
-
-        case 7: {
-            listDevices(devices);
-            int idx = getDeviceIndex(devices.size());
-            if (idx >= 0) {
-                std::cout << "Notification type (0=SMS, 1=Alarm, 2=Log): ";
-                std::string tStr;
-                std::getline(std::cin, tStr);
-                int t = std::atoi(tStr.c_str());
-                if (t >= 0 && t <= 2) {
-                    NotificationType nt = static_cast<NotificationType>(t);
-                    notifMgr.setupDevice(devices[idx], nt);
-                    std::cout << "Set " << NotificationManager::typeName(nt)
-                              << " notification for " << devices[idx]->getName() << std::endl;
-                }
-            }
-            break;
-        }
-
-        case 8: {
-            listDevices(devices);
-            int idx = getDeviceIndex(devices.size());
-            if (idx >= 0) {
-                std::cout << "Triggering failure on " << devices[idx]->getName() << "..." << std::endl;
-                devices[idx]->triggerFailure();
-            }
-            break;
-        }
-
-        case 9: {
-            std::cout << "Select mode:" << std::endl;
-            std::cout << "  1. Normal" << std::endl;
-            std::cout << "  2. Evening" << std::endl;
-            std::cout << "  3. Party" << std::endl;
-            std::cout << "  4. Cinema" << std::endl;
-            std::cout << "Choice: ";
-            std::string mStr;
-            std::getline(std::cin, mStr);
-            int m = std::atoi(mStr.c_str());
-            if (m >= 1 && m <= 4) {
-                IModeStrategy* modes[] = { &normalMode, &eveningMode, &partyMode, &cinemaMode };
-                modeCtx.setMode(modes[m - 1]);
-                std::cout << "Mode set to: " << modeCtx.getModeName() << std::endl;
-            } else {
-                std::cout << "Invalid choice!" << std::endl;
-            }
-            break;
-        }
-
-        case 10: {
-            std::cout << "Select state:" << std::endl;
-            std::cout << "  1. Normal" << std::endl;
-            std::cout << "  2. High Performance" << std::endl;
-            std::cout << "  3. Low Power" << std::endl;
-            std::cout << "  4. Sleep" << std::endl;
-            std::cout << "Choice: ";
-            std::string sStr;
-            std::getline(std::cin, sStr);
-            int s = std::atoi(sStr.c_str());
-            if (s >= 1 && s <= 4) {
-                std::string names[] = { "Normal", "High Performance", "Low Power", "Sleep" };
-                stateMgr.changeState(names[s - 1]);
-            } else {
-                std::cout << "Invalid choice!" << std::endl;
-            }
-            break;
-        }
-
-        case 11:
-            stateMgr.undo();
-            break;
-
-        case 12:
-            stateMgr.redo();
-            break;
-
-        case 13: {
-            std::cout << "Alarm duration in seconds (default 10): ";
-            std::string asStr;
-            std::getline(std::cin, asStr);
-            int as = asStr.empty() ? 10 : std::atoi(asStr.c_str());
-            std::cout << "Flash count (default 5): ";
-            std::string fcStr;
-            std::getline(std::cin, fcStr);
-            int fc = fcStr.empty() ? 5 : std::atoi(fcStr.c_str());
-            DetectionSequence det(as, fc);
-            det.execute(devices);
-            break;
-        }
-
-        case 14: {
-            std::cout << "Alarm duration in seconds (default 5): ";
-            std::string saStr;
-            std::getline(std::cin, saStr);
-            int sa = saStr.empty() ? 5 : std::atoi(saStr.c_str());
-            std::cout << "Light duration in seconds (default 5): ";
-            std::string lsStr;
-            std::getline(std::cin, lsStr);
-            int ls = lsStr.empty() ? 5 : std::atoi(lsStr.c_str());
-            SecuritySequence sec(sa, ls);
-            sec.execute(devices);
-            break;
-        }
-
-        case 15:
-            cmdHistory.undoCommand();
-            break;
-
-        case 16:
-            cmdHistory.redoCommand();
-            break;
-
-        case 17:
-            cmdHistory.printHistory();
-            break;
-
-        case 18: {
-            std::cout << "Light name: ";
-            std::string lname;
-            std::getline(std::cin, lname);
-            std::cout << "Color (White/Yellow/Red...): ";
-            std::string lcolor;
-            std::getline(std::cin, lcolor);
-            std::cout << "Illumination (0-100): ";
-            std::string lilStr;
-            std::getline(std::cin, lilStr);
-            int lil = std::atoi(lilStr.c_str());
-            Light* nl = new Light(lname, lcolor, lil);
-            devices.push_back(nl);
-            std::cout << "Created: ";
-            nl->printInfo();
-            break;
-        }
-
-        case 19: {
-            std::cout << "Camera name: ";
-            std::string cname;
-            std::getline(std::cin, cname);
-            Camera* nc = new Camera(cname);
-            devices.push_back(nc);
-            std::cout << "Created: ";
-            nc->printInfo();
-            break;
-        }
-
-        case 20: {
-            std::cout << "China light model name: ";
-            std::string clname;
-            std::getline(std::cin, clname);
-            ChinaLight* cl = new ChinaLight(clname);
-            ChinaLightAdapter* cla = new ChinaLightAdapter(cl);
-            devices.push_back(cla);
-            std::cout << "Created with adapter: ";
-            cla->printInfo();
-            break;
-        }
-
-        case 21: {
-            std::cout << "MusicSystem name: ";
-            std::string msname;
-            std::getline(std::cin, msname);
-            MusicSystem* ms = new MusicSystem(msname);
-            devices.push_back(ms);
-            std::cout << "Created: ";
-            ms->printInfo();
-            break;
-        }
-
-        case 22: {
-            Alarm* a = Alarm::getInstance();
-            // Listeye ekle (eger yoksa)
-            bool found = false;
-            for (size_t i = 0; i < devices.size(); ++i) {
-                if (devices[i] == a) { found = true; break; }
-            }
-            if (!found) devices.push_back(a);
-            std::cout << "Alarm Singleton:" << std::endl;
-            a->printInfo();
-            break;
-        }
-
-        case 30: {
-            // Mevcut cihazlari temizle (demo icin bos baslasin)
-            for (size_t i = 0; i < devices.size(); ++i) {
-                if (devices[i]->getType() != "Alarm (Singleton)") {
-                    delete devices[i];
-                }
-            }
-            devices.clear();
-
-            runScenarioDemo(devices, modeCtx,
-                           normalMode, eveningMode, partyMode, cinemaMode,
-                           stateMgr, notifMgr, cmdHistory);
-            break;
-        }
-
-        default:
-            std::cout << "Invalid choice! Try again." << std::endl;
-        }
-    }
-
-    // ---- CLEANUP ----
-    for (size_t i = 0; i < devices.size(); ++i) {
-        if (devices[i]->getType() != "Alarm (Singleton)") {
-            delete devices[i];
-        }
-    }
-
-    std::cout << std::endl;
-    std::cout << "MSH Smart Home shut down. Goodbye!" << std::endl;
+    SmartHome home;
+    home.run();
     return 0;
 }
